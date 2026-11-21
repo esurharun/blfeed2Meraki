@@ -1,0 +1,29 @@
+# /etc/systemd/system/blfeed2Meraki.service  +  blfeed2Meraki-hits.service
+# Split this file into the two units at the "# ---" markers.
+# Settings come from blfeed2Meraki.env next to blfeed2Meraki.py; adjust the paths if yours differ.
+
+# --- blfeed2Meraki.service
+[Unit]
+Description=Sync IP blocklist feed to Meraki MX (runs until stopped, every BLFEED2MERAKI_SLEEP_MINUTES)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/bin/python3 /opt/blfeed2Meraki/blfeed2Meraki.py sync
+Restart=always
+RestartSec=30
+
+[Install]
+WantedBy=multi-user.target
+
+# --- blfeed2Meraki-hits.service
+[Unit]
+Description=blfeed2Meraki syslog hit counter
+After=network-online.target
+
+[Service]
+ExecStart=/usr/bin/python3 /opt/blfeed2Meraki/blfeed2Meraki.py listen
+Restart=always
+
+[Install]
+WantedBy=multi-user.target

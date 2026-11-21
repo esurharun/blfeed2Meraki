@@ -1,0 +1,7 @@
+# Real settings, including the Meraki API key
+blfeed2Meraki.env
+*.env
+!*.env.example
+
+__pycache__/
+*.pyc
