@@ -208,7 +208,42 @@ Notes:
 
 - Only denied flows involving an address on the current block list are counted. The list the listener uses is written by `sync` and reloaded within 30 seconds of a change.
 - Both MX log formats are understood: the older `flows` records and the `firewall` records used by firmware MX 18.101 and later.
-- Counts are kept in `hits.db` under `BLFEED2MERAKI_STATE_DIR`. Delete the file to reset them.
+- Counts are kept in `hits.db` under `BLFEED2MERAKI_STATE_DIR`. Delete the file to reset them (this also discards hits not yet uploaded).
+
+### Uploading hits to an endpoint
+
+The listener can also post every hit to a web endpoint, in addition to counting it in `hits.db`. Set the endpoint URL and the Sceptive block `api_token` the hits belong to:
+
+```ini
+BLFEED2MERAKI_HITS_URL=https://block.example.com/api/hits
+BLFEED2MERAKI_HITS_API_TOKEN=client-token-123
+BLFEED2MERAKI_HITS_BATCH_SIZE=500
+BLFEED2MERAKI_HITS_BATCH_SECONDS=30
+```
+
+Hits are sent in batches: as soon as 500 are waiting, or 30 seconds after the last send if at least one is waiting, whichever comes first. Each batch is one `POST` with a JSON body:
+
+```json
+{"api_token": "client-token-123",
+ "hits": [{"ip": "45.61.10.7", "timestamp": "2026-12-01T10:15:00Z"}, ...]}
+```
+
+`ip` is the blocked address and `timestamp` is when the listener received the log record, in UTC.
+
+**Failover.** Every hit is first written to an outbox table in `hits.db`, in the same transaction as the local count, and leaves the outbox only after the endpoint has accepted its batch. So nothing is lost when:
+
+- the endpoint is down, slow, or returns an error: the batch is retried with increasing waits (up to 5 minutes), and `Retry-After` on a 429 or 503 is honoured;
+- the network is down: hits keep being counted locally and queue up;
+- the listener is stopped, restarted or crashes: the backlog is sent, oldest first, when it starts again. On a normal stop it first tries to send what is queued.
+- the upload URL was not set yet: the outbox is filled in every session, with or without `BLFEED2MERAKI_HITS_URL`, so hits from past sessions are sent once the URL is configured and the listener restarted.
+
+Hits counted by a version of `blfeed2Meraki.py` from before the outbox existed are queued once, the first time the new version opens `hits.db`. That version kept only a count and the first and last time per blocked IP and peer, so those first and last times are what is sent; the individual hits in between cannot be recovered.
+
+Resending is safe: the endpoint treats `(api_token, timestamp, ip)` as unique and skips duplicates, so a batch whose response was lost is never counted twice. A consequence is that several hits on the same IP within the same second count as one at the endpoint, while `hits.db` counts each.
+
+During a very long outage the backlog is capped at `BLFEED2MERAKI_HITS_QUEUE_MAX` hits (1,000,000 by default); beyond that the oldest are dropped, with a warning. `hits` shows how many are `waiting for upload`.
+
+Failures are logged as `warning: hit upload to ... failed (...); N hits kept, retry in Ns`, and recovery as `hit upload: endpoint reachable again`. With `listen --debug`, every batch sent is logged too.
 
 Debugging the listener:
 
@@ -268,6 +303,17 @@ BLFEED2MERAKI_LIMIT=10 python3 /opt/blfeed2Meraki/blfeed2Meraki.py sync --dry-ru
 | `BLFEED2MERAKI_LISTEN_ADDR` | `0.0.0.0` | Address the syslog listener binds to |
 | `BLFEED2MERAKI_LISTEN_PORT` | `5514` | UDP port the syslog listener binds to |
 
+### Hit upload
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `BLFEED2MERAKI_HITS_URL` | empty | Endpoint the listener posts hits to. Empty: hits are queued in `hits.db` until it is set |
+| `BLFEED2MERAKI_HITS_API_TOKEN` | — | Sceptive block `api_token` the hits belong to. Required when the URL is set |
+| `BLFEED2MERAKI_HITS_BATCH_SIZE` | `500` | Send as soon as this many hits are waiting (1 to 10000) |
+| `BLFEED2MERAKI_HITS_BATCH_SECONDS` | `30` | Send this long after the last send if any hits are waiting |
+| `BLFEED2MERAKI_HITS_TIMEOUT` | `30` | Seconds to wait for the endpoint's response |
+| `BLFEED2MERAKI_HITS_QUEUE_MAX` | `1000000` | Most hits kept waiting during an outage; the oldest are dropped beyond this |
+
 ## Reliability
 
 - **Retries.** Timeouts, dropped connections and 5xx responses are retried with increasing waits. Rate-limit responses are waited out.
@@ -325,4 +371,4 @@ Run `remove` with the same `BLFEED2MERAKI_DIRECTIONS` the sync used, so it finds
 | `blfeed2Meraki.env.example` | Template for `blfeed2Meraki.env` |
 | `blfeed2Meraki.service` | systemd units for the sync loop and the hit counter |
 | `/var/lib/blfeed2Meraki/blocklist.txt` | The list last synced, read by the hit counter |
-| `/var/lib/blfeed2Meraki/hits.db` | Hit counts (SQLite) |
+| `/var/lib/blfeed2Meraki/hits.db` | Hit counts and hits waiting for upload (SQLite) |

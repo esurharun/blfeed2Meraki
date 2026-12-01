@@ -9,7 +9,8 @@ count hits from the MX's syslog. Python 3.8+, standard library only.
   blfeed2Meraki.py sync --once        sync one time and exit
   blfeed2Meraki.py sync --dry-run     show what one sync would change, change nothing, and exit
   blfeed2Meraki.py listen [--debug [--verbose]]
-                                      UDP syslog listener that counts denied flows per blocked IP
+                                      UDP syslog listener that counts denied flows per blocked IP,
+                                      and uploads each hit to BLFEED2MERAKI_HITS_URL if it is set
   blfeed2Meraki.py hits [--json]      show hit counts
   blfeed2Meraki.py remove             delete the rule, groups and objects this tool manages
 
@@ -28,9 +29,11 @@ import ipaddress
 import json
 import os
 import re
+import signal
 import socket
 import sqlite3
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -703,16 +706,46 @@ class Blocklist:
 
 def open_db():
     os.makedirs(STATE_DIR, exist_ok=True)
-    db = sqlite3.connect(DB_FILE)
+    # the listener and the uploader thread each hold a connection: WAL lets one
+    # read while the other writes, and the timeout waits out the other's commit
+    db = sqlite3.connect(DB_FILE, timeout=30)
+    db.execute("PRAGMA journal_mode=WAL")
     db.execute("""CREATE TABLE IF NOT EXISTS hits (
         blocked_ip TEXT, peer TEXT, proto TEXT, dport INTEGER, firewall TEXT,
         hits INTEGER, first_seen REAL, last_seen REAL,
         PRIMARY KEY (blocked_ip, peer, proto, dport, firewall))""")
+    # hits waiting to be uploaded; a row is deleted only once the endpoint accepted it.
+    # Every hit is queued, also while no upload URL is set, so hits from any session
+    # are sent once BLFEED2MERAKI_HITS_URL is configured.
+    db.execute("""CREATE TABLE IF NOT EXISTS hit_outbox (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, ip TEXT NOT NULL, ts REAL NOT NULL)""")
+    if db.execute("PRAGMA user_version").fetchone()[0] < 1:
+        # hits.db from before the outbox existed: per-hit times were never stored,
+        # only first_seen / last_seen per (ip, peer, proto, port, firewall), so
+        # queue those, oldest first. The endpoint skips any it already has.
+        db.execute("""INSERT INTO hit_outbox (ip, ts)
+            SELECT ip, ts FROM (SELECT blocked_ip AS ip, first_seen AS ts FROM hits
+                                UNION SELECT blocked_ip, last_seen FROM hits)
+            ORDER BY ts""")
+        db.execute("PRAGMA user_version = 1")
+    db.commit()
     return db
 
 
+def trim_outbox(db, limit):
+    """Bounds the upload backlog: beyond `limit` hits, the oldest are dropped."""
+    excess = db.execute("SELECT COUNT(*) FROM hit_outbox").fetchone()[0] - limit
+    if excess > 0:
+        db.execute("DELETE FROM hit_outbox WHERE id IN "
+                   "(SELECT id FROM hit_outbox ORDER BY id LIMIT ?)", (excess,))
+        db.commit()
+        log(f"warning: upload backlog above BLFEED2MERAKI_HITS_QUEUE_MAX={limit}, "
+            f"dropped the {excess} oldest hits")
+
+
 def record(db, blocklist, line, now):
-    """Counts the line if it is a denied flow involving a blocklisted IP.
+    """Counts the line if it is a denied flow involving a blocklisted IP, and queues
+    it for upload in the same transaction as the count.
     Returns "hit", "unlisted" (denied flow, IP not on the list) or "ignored"."""
     flow = parse_flow(line)
     if not flow:
@@ -728,7 +761,142 @@ def record(db, blocklist, line, now):
         ON CONFLICT(blocked_ip, peer, proto, dport, firewall)
         DO UPDATE SET hits = hits + 1, last_seen = excluded.last_seen""",
                (blocked, peer, proto, dport, fw, now, now))
+    db.execute("INSERT INTO hit_outbox (ip, ts) VALUES (?, ?)", (blocked, now))
     return "hit"
+
+
+# ---------------------------------------------------------------- hit upload
+
+MAX_BATCH = 10000  # the endpoint refuses larger batches
+
+
+def _retry_after(headers):
+    try:
+        return min(max(float(headers.get("Retry-After") or ""), 1.0), 600.0)
+    except ValueError:  # missing, or an HTTP date
+        return None
+
+
+class HitUploader(threading.Thread):
+    """Posts hits to BLFEED2MERAKI_HITS_URL as {"api_token": ..., "hits": [{"ip", "timestamp"}]}.
+
+    Failover: the listener writes each hit to the hit_outbox table in hits.db in the
+    same transaction as the local count, and a row leaves the outbox only after the
+    endpoint has accepted its batch. An endpoint outage, a network failure, a restart
+    or a crash therefore loses nothing; the backlog is sent, oldest first, once the
+    endpoint answers again; that includes hits from past sessions and from sessions
+    that ran without an upload URL. The endpoint skips (api_token, timestamp, ip) duplicates,
+    so resending a batch whose response was lost never double-counts.
+
+    A batch is sent as soon as BATCH_SIZE hits are waiting, or BATCH_SECONDS after
+    the last send if at least one hit is waiting. Failures back off exponentially
+    (up to 5 minutes), honouring Retry-After on 429/503."""
+
+    def __init__(self, debug=False):
+        super().__init__(name="hit-uploader", daemon=True)
+        self.url = env("BLFEED2MERAKI_HITS_URL")
+        self.token = env("BLFEED2MERAKI_HITS_API_TOKEN")
+        self.size = int(env("BLFEED2MERAKI_HITS_BATCH_SIZE", "500"))
+        self.interval = float(env("BLFEED2MERAKI_HITS_BATCH_SECONDS", "30"))
+        self.timeout = float(env("BLFEED2MERAKI_HITS_TIMEOUT", "30"))
+        self.max_queue = int(env("BLFEED2MERAKI_HITS_QUEUE_MAX", "1000000"))
+        self.debug = debug
+        if not re.match(r"https?://", self.url):
+            sys.exit("BLFEED2MERAKI_HITS_URL must start with http:// or https://")
+        if not self.token:
+            sys.exit("BLFEED2MERAKI_HITS_API_TOKEN must be set when BLFEED2MERAKI_HITS_URL is set")
+        if not 1 <= self.size <= MAX_BATCH:
+            sys.exit(f"BLFEED2MERAKI_HITS_BATCH_SIZE must be between 1 and {MAX_BATCH}")
+        if self.interval <= 0:
+            sys.exit("BLFEED2MERAKI_HITS_BATCH_SECONDS must be greater than 0")
+        self.stopping = threading.Event()
+
+    def pending(self, db, cap=None):
+        if cap is None:
+            return db.execute("SELECT COUNT(*) FROM hit_outbox").fetchone()[0]
+        return db.execute("SELECT COUNT(*) FROM (SELECT 1 FROM hit_outbox LIMIT ?)",
+                          (cap,)).fetchone()[0]
+
+    def trim(self, db):
+        trim_outbox(db, self.max_queue)
+
+    def post(self, body):
+        """Returns (ok, seconds to wait before retrying or None, parsed response)."""
+        headers = {"Content-Type": "application/json", "Accept": "application/json",
+                   "User-Agent": "blfeed2Meraki/1.2"}
+        req = urllib.request.Request(self.url, data=json.dumps(body).encode(),
+                                     method="POST", headers=headers)
+        try:
+            with _opener.open(req, timeout=self.timeout) as r:
+                raw = r.read()
+        except urllib.error.HTTPError as e:
+            detail = e.read().decode("utf-8", "replace")[:300].strip()
+            problem = f"HTTP {e.code}" + (f" {detail}" if detail else "")
+            return False, _retry_after(e.headers), problem
+        except (OSError, http.client.HTTPException) as e:  # timeout, reset, DNS, TLS
+            return False, None, f"{type(e).__name__}: {e}"
+        try:
+            return True, None, json.loads(raw) if raw else {}
+        except ValueError:
+            return True, None, {}
+
+    def send_batch(self, db):
+        rows = db.execute("SELECT id, ip, ts FROM hit_outbox ORDER BY id LIMIT ?",
+                          (self.size,)).fetchall()
+        body = {"api_token": self.token, "hits": [
+            {"ip": ip, "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts))}
+            for _, ip, ts in rows]}
+        ok, wait, result = self.post(body)
+        if not ok:
+            return False, wait, result
+        # ids only grow and only the listener inserts, so the range is exactly this batch
+        db.execute("DELETE FROM hit_outbox WHERE id BETWEEN ? AND ?", (rows[0][0], rows[-1][0]))
+        db.commit()
+        if self.debug:
+            inserted = result.get("inserted", "?") if isinstance(result, dict) else "?"
+            log(f"hit upload: sent {len(rows)}, inserted {inserted}, "
+                f"{self.pending(db)} still queued")
+        return True, None, None
+
+    def run(self):
+        db = open_db()
+        self.trim(db)
+        backlog = self.pending(db)
+        if backlog:
+            log(f"hit upload: {backlog} hits queued from past sessions, sending them first")
+        last_send = time.monotonic()
+        failures, retry_at, last_trim = 0, 0.0, time.monotonic()
+        while True:
+            stopping = self.stopping.is_set()
+            now = time.monotonic()
+            if now - last_trim >= 60:
+                self.trim(db)
+                last_trim = now
+            queued = self.pending(db, self.size)
+            due = queued and (queued >= self.size or stopping or now - last_send >= self.interval)
+            if stopping and (not queued or now < retry_at):
+                return  # whatever is left stays queued for the next start
+            if due and now >= retry_at:
+                ok, wait, problem = self.send_batch(db)
+                if ok:
+                    if failures:
+                        log(f"hit upload: endpoint reachable again, "
+                            f"{self.pending(db)} hits still queued")
+                    failures, last_send = 0, time.monotonic()
+                    continue  # a full batch may be waiting already
+                failures += 1
+                delay = wait or min(2 ** failures, 300)
+                retry_at = time.monotonic() + delay
+                log(f"warning: hit upload to {self.url} failed ({problem}); "
+                    f"{self.pending(db)} hits kept, retry in {delay:g}s")
+                if stopping:
+                    return
+            self.stopping.wait(1.0)
+
+    def close(self, timeout=15):
+        """Flush what is queued (within the timeout) and stop."""
+        self.stopping.set()
+        self.join(timeout)
 
 
 LABEL = {"hit": "HIT     ", "unlisted": "unlisted", "ignored": "ignored "}
@@ -736,29 +904,53 @@ LABEL = {"hit": "HIT     ", "unlisted": "unlisted", "ignored": "ignored "}
 
 def cmd_listen(args):
     db, blocklist = open_db(), Blocklist(BLOCKLIST_FILE)
+    uploader = None
+    if env("BLFEED2MERAKI_HITS_URL", ""):
+        uploader = HitUploader(debug=args.debug or args.verbose)
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.bind((env("BLFEED2MERAKI_LISTEN_ADDR", "0.0.0.0"), int(env("BLFEED2MERAKI_LISTEN_PORT", "5514"))))
     sock.settimeout(1.0)
+    # systemd stops the service with SIGTERM: exit through the finally below
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     print(f"listening on udp/{sock.getsockname()[1]}", flush=True)
+    if uploader:
+        print(f"uploading hits to {uploader.url} every {uploader.size} hits or "
+              f"{uploader.interval:g}s", flush=True)
+        uploader.start()
+    else:
+        print("BLFEED2MERAKI_HITS_URL not set: hits are queued in hits.db and uploaded "
+              "once it is", flush=True)
+    queue_max = int(env("BLFEED2MERAKI_HITS_QUEUE_MAX", "1000000"))
     last_reload = last_commit = 0
-    while True:
-        now = time.time()
-        if now - last_reload > 30:
-            if blocklist.reload() and (args.debug or args.verbose):
-                print(f"blocklist loaded: {blocklist.count} entries", flush=True)
-            last_reload = now
-        if now - last_commit > 1:  # batch writes: at most one commit a second
-            db.commit()
-            last_commit = now
-        try:
-            data, sender = sock.recvfrom(8192)
-        except socket.timeout:
-            continue
-        line = data.decode("utf-8", "replace")
-        result = record(db, blocklist, line, now)
-        # --debug prints counted hits; adding --verbose prints every record received
-        if args.verbose or (args.debug and result == "hit"):
-            print(f"{LABEL[result]} {sender[0]}  {line.strip()}", flush=True)
+    last_trim = time.time()
+    try:
+        while True:
+            now = time.time()
+            if not uploader and now - last_trim > 60:  # the uploader trims when it runs
+                trim_outbox(db, queue_max)
+                last_trim = now
+            if now - last_reload > 30:
+                if blocklist.reload() and (args.debug or args.verbose):
+                    print(f"blocklist loaded: {blocklist.count} entries", flush=True)
+                last_reload = now
+            if now - last_commit > 1:  # batch writes: at most one commit a second
+                db.commit()
+                last_commit = now
+            try:
+                data, sender = sock.recvfrom(8192)
+            except socket.timeout:
+                continue
+            line = data.decode("utf-8", "replace")
+            result = record(db, blocklist, line, now)
+            # --debug prints counted hits; adding --verbose prints every record received
+            if args.verbose or (args.debug and result == "hit"):
+                print(f"{LABEL[result]} {sender[0]}  {line.strip()}", flush=True)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        db.commit()  # nothing counted is lost, and the uploader can see the last hits
+        if uploader:
+            uploader.close()
 
 
 def cmd_hits(args):
@@ -766,12 +958,15 @@ def cmd_hits(args):
     rows = db.execute("""SELECT blocked_ip, SUM(hits), COUNT(DISTINCT peer), MAX(last_seen)
         FROM hits GROUP BY blocked_ip ORDER BY 2 DESC LIMIT ?""", (args.top,)).fetchall()
     total = db.execute("SELECT COALESCE(SUM(hits), 0) FROM hits").fetchone()[0]
+    queued = db.execute("SELECT COUNT(*) FROM hit_outbox").fetchone()[0]
     if args.json:
-        print(json.dumps({"total_hits": total, "top": [
+        print(json.dumps({"total_hits": total, "upload_queued": queued, "top": [
             {"ip": ip, "hits": n, "peers": peers, "last_seen": int(last)}
             for ip, n, peers, last in rows]}, indent=2))
         return
-    print(f"total blocked flows: {total}\n")
+    print(f"total blocked flows: {total}")
+    print(f"waiting for upload:  {queued}")
+    print()
     print(f"{'blocked ip':<18}{'hits':>8}{'peers':>7}  last seen")
     for ip, n, peers, last in rows:
         print(f"{ip:<18}{n:>8}{peers:>7}  {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(last))}")

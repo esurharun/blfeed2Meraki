@@ -18,12 +18,14 @@ WantedBy=multi-user.target
 
 # --- blfeed2Meraki-hits.service
 [Unit]
-Description=blfeed2Meraki syslog hit counter
+Description=blfeed2Meraki syslog hit counter (and hit upload, if BLFEED2MERAKI_HITS_URL is set)
 After=network-online.target
+Wants=network-online.target
 
 [Service]
 ExecStart=/usr/bin/python3 /opt/blfeed2Meraki/blfeed2Meraki.py listen
 Restart=always
+RestartSec=5
 
 [Install]
 WantedBy=multi-user.target
