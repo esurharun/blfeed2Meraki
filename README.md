@@ -241,6 +241,8 @@ Hits counted by a version of `blfeed2Meraki.py` from before the outbox existed a
 
 Resending is safe: the endpoint treats `(api_token, timestamp, ip)` as unique and skips duplicates, so a batch whose response was lost is never counted twice. A consequence is that several hits on the same IP within the same second count as one at the endpoint, while `hits.db` counts each.
 
+**Flood protection.** An IP that is blocked over and over, for example once a second by a scanner or a misbehaving client, would otherwise fill the upload with near-identical records. Once an IP has more than `BLFEED2MERAKI_FLOOD_HITS` hits (30) within `BLFEED2MERAKI_FLOOD_WINDOW` seconds (30), only one of its hits is uploaded every `BLFEED2MERAKI_FLOOD_INTERVAL` seconds (30), until its rate drops back below the limit. An IP blocked every second for a minute is therefore uploaded about 31 times, not 60, and after that once every 30 seconds instead of 30 times. The listener logs `flood: <ip> over 30 hits in 30s, ...` when an IP starts flooding. Local counts in `hits.db` and the `hits` command still include every hit. The flood state is kept in memory, so it starts over when the listener restarts. Set `BLFEED2MERAKI_FLOOD_HITS=0` to upload every hit.
+
 During a very long outage the backlog is capped at `BLFEED2MERAKI_HITS_QUEUE_MAX` hits (1,000,000 by default); beyond that the oldest are dropped, with a warning. `hits` shows how many are `waiting for upload`.
 
 Failures are logged as `warning: hit upload to ... failed (...); N hits kept, retry in Ns`, and recovery as `hit upload: endpoint reachable again`. With `listen --debug`, every batch sent is logged too.
@@ -250,7 +252,7 @@ Debugging the listener:
 | Command | Prints |
 |---|---|
 | `listen --debug` | Each record that was counted as a hit |
-| `listen --debug --verbose` | Every record received, labelled `HIT`, `unlisted` (a denied flow, but the IP is not on the list) or `ignored` (anything else), with the sender's IP |
+| `listen --debug --verbose` | Every record received, labelled `HIT`, `HIT-thr` (counted, but held back from upload by flood protection), `unlisted` (a denied flow, but the IP is not on the list) or `ignored` (anything else), with the sender's IP |
 
 Both modes also print `blocklist loaded: N entries` whenever the list is read.
 
@@ -313,6 +315,9 @@ BLFEED2MERAKI_LIMIT=10 python3 /opt/blfeed2Meraki/blfeed2Meraki.py sync --dry-ru
 | `BLFEED2MERAKI_HITS_BATCH_SECONDS` | `30` | Send this long after the last send if any hits are waiting |
 | `BLFEED2MERAKI_HITS_TIMEOUT` | `30` | Seconds to wait for the endpoint's response |
 | `BLFEED2MERAKI_HITS_QUEUE_MAX` | `1000000` | Most hits kept waiting during an outage; the oldest are dropped beyond this |
+| `BLFEED2MERAKI_FLOOD_HITS` | `30` | An IP with more hits than this within the flood window is throttled for upload. `0` turns flood protection off |
+| `BLFEED2MERAKI_FLOOD_WINDOW` | `30` | Seconds over which an IP's hits are counted for flood protection |
+| `BLFEED2MERAKI_FLOOD_INTERVAL` | `30` | While an IP is throttled, upload one of its hits per this many seconds |
 
 ## Reliability
 

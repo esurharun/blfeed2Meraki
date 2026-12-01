@@ -24,6 +24,7 @@ Settings are read from blfeed2Meraki.env in the same directory as this script (s
 blfeed2Meraki.env.example). A variable already set in the environment wins over the file.
 """
 import argparse
+import collections
 import http.client
 import ipaddress
 import json
@@ -743,10 +744,64 @@ def trim_outbox(db, limit):
             f"dropped the {excess} oldest hits")
 
 
-def record(db, blocklist, line, now):
+class FloodGate:
+    """Anti-flood for the upload: an IP with more than `limit` hits in the last
+    `window` seconds is uploaded at most once every `interval` seconds until it
+    calms down. Local counts in hits.db are not affected. limit=0 turns it off."""
+
+    def __init__(self, limit, window, interval):
+        if limit < 0 or window <= 0 or interval <= 0:
+            sys.exit("BLFEED2MERAKI_FLOOD_HITS must be 0 (off) or more, and "
+                     "BLFEED2MERAKI_FLOOD_WINDOW and BLFEED2MERAKI_FLOOD_INTERVAL above 0")
+        self.limit, self.window, self.interval = limit, window, interval
+        self.recent = {}   # ip -> deque of its latest hit times (at most limit + 1)
+        self.queued = {}   # ip -> time its last hit was queued for upload
+        self.flooding = set()
+        self.last_prune = time.time()
+
+    @classmethod
+    def from_env(cls):
+        return cls(int(env("BLFEED2MERAKI_FLOOD_HITS", "30")),
+                   float(env("BLFEED2MERAKI_FLOOD_WINDOW", "30")),
+                   float(env("BLFEED2MERAKI_FLOOD_INTERVAL", "30")))
+
+    def allow(self, ip, now):
+        """True if this hit should be queued for upload."""
+        if not self.limit:
+            return True
+        q = self.recent.setdefault(ip, collections.deque(maxlen=self.limit + 1))
+        q.append(now)
+        while q[0] < now - self.window:  # the window includes both ends: 1 hit/s for 30s = 31
+            q.popleft()
+        if len(q) <= self.limit:
+            self.flooding.discard(ip)
+        else:
+            if ip not in self.flooding:
+                self.flooding.add(ip)
+                log(f"flood: {ip} over {self.limit} hits in {self.window:g}s, "
+                    f"uploading 1 hit per {self.interval:g}s until it calms down")
+            if now - self.queued.get(ip, float("-inf")) < self.interval:
+                return False
+        self.queued[ip] = now
+        return True
+
+    def prune(self, now):
+        """Forget IPs that have been quiet long enough not to matter any more."""
+        if now - self.last_prune < 60:
+            return
+        self.last_prune = now
+        quiet = now - max(self.window, self.interval)
+        for ip in [ip for ip, q in self.recent.items() if q[-1] <= quiet]:
+            del self.recent[ip]
+            self.queued.pop(ip, None)
+            self.flooding.discard(ip)
+
+
+def record(db, blocklist, line, now, gate=None):
     """Counts the line if it is a denied flow involving a blocklisted IP, and queues
-    it for upload in the same transaction as the count.
-    Returns "hit", "unlisted" (denied flow, IP not on the list) or "ignored"."""
+    it for upload in the same transaction as the count, unless the flood gate holds
+    it back. Returns "hit", "throttled" (counted, not queued for upload),
+    "unlisted" (denied flow, IP not on the list) or "ignored"."""
     flow = parse_flow(line)
     if not flow:
         return "ignored"
@@ -761,6 +816,8 @@ def record(db, blocklist, line, now):
         ON CONFLICT(blocked_ip, peer, proto, dport, firewall)
         DO UPDATE SET hits = hits + 1, last_seen = excluded.last_seen""",
                (blocked, peer, proto, dport, fw, now, now))
+    if gate and not gate.allow(blocked, now):
+        return "throttled"
     db.execute("INSERT INTO hit_outbox (ip, ts) VALUES (?, ?)", (blocked, now))
     return "hit"
 
@@ -899,11 +956,13 @@ class HitUploader(threading.Thread):
         self.join(timeout)
 
 
-LABEL = {"hit": "HIT     ", "unlisted": "unlisted", "ignored": "ignored "}
+LABEL = {"hit": "HIT     ", "throttled": "HIT-thr ", "unlisted": "unlisted",
+         "ignored": "ignored "}
 
 
 def cmd_listen(args):
     db, blocklist = open_db(), Blocklist(BLOCKLIST_FILE)
+    gate = FloodGate.from_env()
     uploader = None
     if env("BLFEED2MERAKI_HITS_URL", ""):
         uploader = HitUploader(debug=args.debug or args.verbose)
@@ -920,6 +979,9 @@ def cmd_listen(args):
     else:
         print("BLFEED2MERAKI_HITS_URL not set: hits are queued in hits.db and uploaded "
               "once it is", flush=True)
+    if gate.limit:
+        print(f"flood protection: an IP with over {gate.limit} hits in {gate.window:g}s is "
+              f"uploaded once per {gate.interval:g}s", flush=True)
     queue_max = int(env("BLFEED2MERAKI_HITS_QUEUE_MAX", "1000000"))
     last_reload = last_commit = 0
     last_trim = time.time()
@@ -936,14 +998,15 @@ def cmd_listen(args):
             if now - last_commit > 1:  # batch writes: at most one commit a second
                 db.commit()
                 last_commit = now
+            gate.prune(now)
             try:
                 data, sender = sock.recvfrom(8192)
             except socket.timeout:
                 continue
             line = data.decode("utf-8", "replace")
-            result = record(db, blocklist, line, now)
+            result = record(db, blocklist, line, now, gate)
             # --debug prints counted hits; adding --verbose prints every record received
-            if args.verbose or (args.debug and result == "hit"):
+            if args.verbose or (args.debug and result in ("hit", "throttled")):
                 print(f"{LABEL[result]} {sender[0]}  {line.strip()}", flush=True)
     except KeyboardInterrupt:
         pass
