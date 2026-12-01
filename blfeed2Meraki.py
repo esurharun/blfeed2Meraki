@@ -867,6 +867,9 @@ class HitUploader(threading.Thread):
         if self.interval <= 0:
             sys.exit("BLFEED2MERAKI_HITS_BATCH_SECONDS must be greater than 0")
         self.stopping = threading.Event()
+        # read by the listener's status line (plain ints/strings: safe under the GIL)
+        self.sent = self.inserted = 0
+        self.failing_since = self.problem = None
 
     def pending(self, db, cap=None):
         if cap is None:
@@ -909,11 +912,22 @@ class HitUploader(threading.Thread):
         # ids only grow and only the listener inserts, so the range is exactly this batch
         db.execute("DELETE FROM hit_outbox WHERE id BETWEEN ? AND ?", (rows[0][0], rows[-1][0]))
         db.commit()
+        inserted = result.get("inserted") if isinstance(result, dict) else None
+        self.sent += len(rows)
+        if isinstance(inserted, int):
+            self.inserted += inserted
         if self.debug:
-            inserted = result.get("inserted", "?") if isinstance(result, dict) else "?"
-            log(f"hit upload: sent {len(rows)}, inserted {inserted}, "
+            log(f"hit upload: sent {len(rows)}, inserted {inserted if inserted is not None else '?'}, "
                 f"{self.pending(db)} still queued")
         return True, None, None
+
+    def status(self):
+        """Upload part of the listener's periodic status line."""
+        text = f"uploaded {self.sent} since start ({self.inserted} new at the endpoint)"
+        if self.failing_since is not None:
+            since = time.strftime("%H:%M:%S", time.localtime(self.failing_since))
+            return f"{text}, endpoint FAILING since {since} ({self.problem})"
+        return f"{text}, endpoint ok"
 
     def run(self):
         db = open_db()
@@ -940,8 +954,12 @@ class HitUploader(threading.Thread):
                         log(f"hit upload: endpoint reachable again, "
                             f"{self.pending(db)} hits still queued")
                     failures, last_send = 0, time.monotonic()
+                    self.failing_since = self.problem = None
                     continue  # a full batch may be waiting already
                 failures += 1
+                self.problem = problem
+                if self.failing_since is None:
+                    self.failing_since = time.time()
                 delay = wait or min(2 ** failures, 300)
                 retry_at = time.monotonic() + delay
                 log(f"warning: hit upload to {self.url} failed ({problem}); "
@@ -958,6 +976,21 @@ class HitUploader(threading.Thread):
 
 LABEL = {"hit": "HIT     ", "throttled": "HIT-thr ", "unlisted": "unlisted",
          "ignored": "ignored "}
+
+
+def status_line(db, counts, period, uploader):
+    """One line for the listener's periodic status, e.g.
+    status: 152 hits in the last 60s, 1234 since start (12 throttled), 98765 in hits.db |
+    uploaded 1200 since start (1198 new at the endpoint), endpoint ok, 34 waiting"""
+    recent = counts["period_hit"] + counts["period_throttled"]
+    session = counts["hit"] + counts["throttled"]
+    total = db.execute("SELECT COALESCE(SUM(hits), 0) FROM hits").fetchone()[0]
+    waiting = db.execute("SELECT COUNT(*) FROM hit_outbox").fetchone()[0]
+    line = (f"status: {recent} hits in the last {period:.0f}s, {session} since start "
+            f"({counts['throttled']} throttled), {total} in hits.db | ")
+    if uploader:
+        return line + f"{uploader.status()}, {waiting} waiting"
+    return line + f"upload off (BLFEED2MERAKI_HITS_URL not set), {waiting} waiting"
 
 
 def cmd_listen(args):
@@ -983,11 +1016,19 @@ def cmd_listen(args):
         print(f"flood protection: an IP with over {gate.limit} hits in {gate.window:g}s is "
               f"uploaded once per {gate.interval:g}s", flush=True)
     queue_max = int(env("BLFEED2MERAKI_HITS_QUEUE_MAX", "1000000"))
+    status_every = float(env("BLFEED2MERAKI_STATUS_SECONDS", "60"))
+    counts = collections.Counter()  # results since start, and "period_*" since the last status
     last_reload = last_commit = 0
-    last_trim = time.time()
+    last_trim = last_status = time.time()
     try:
         while True:
             now = time.time()
+            if status_every > 0 and now - last_status >= status_every:
+                db.commit()
+                print(status_line(db, counts, now - last_status, uploader), flush=True)
+                for k in [k for k in counts if k.startswith("period_")]:
+                    del counts[k]
+                last_status = now
             if not uploader and now - last_trim > 60:  # the uploader trims when it runs
                 trim_outbox(db, queue_max)
                 last_trim = now
@@ -1005,6 +1046,8 @@ def cmd_listen(args):
                 continue
             line = data.decode("utf-8", "replace")
             result = record(db, blocklist, line, now, gate)
+            counts[result] += 1
+            counts["period_" + result] += 1
             # --debug prints counted hits; adding --verbose prints every record received
             if args.verbose or (args.debug and result in ("hit", "throttled")):
                 print(f"{LABEL[result]} {sender[0]}  {line.strip()}", flush=True)

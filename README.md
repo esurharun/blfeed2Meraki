@@ -247,6 +247,21 @@ During a very long outage the backlog is capped at `BLFEED2MERAKI_HITS_QUEUE_MAX
 
 Failures are logged as `warning: hit upload to ... failed (...); N hits kept, retry in Ns`, and recovery as `hit upload: endpoint reachable again`. With `listen --debug`, every batch sent is logged too.
 
+### Listener status
+
+Every 60 seconds (`BLFEED2MERAKI_STATUS_SECONDS`, `0` turns it off) the listener prints one status line, with or without `--debug`:
+
+```
+status: 152 hits in the last 60s, 1234 since start (12 throttled), 98765 in hits.db | uploaded 1200 since start (1198 new at the endpoint), endpoint ok, 34 waiting
+```
+
+- **hits:** hits counted in the last period, since the listener started (with how many flood protection held back from upload), and in `hits.db` overall.
+- **uploaded:** hits the endpoint accepted since the listener started, and how many of those were new to it (the rest were duplicates it already had).
+- **endpoint:** `ok`, or `FAILING since <time> (<last error>)` while uploads are failing.
+- **waiting:** hits queued for upload.
+
+Without `BLFEED2MERAKI_HITS_URL`, the upload part reads `upload off (BLFEED2MERAKI_HITS_URL not set), N waiting`.
+
 Debugging the listener:
 
 | Command | Prints |
@@ -304,6 +319,7 @@ BLFEED2MERAKI_LIMIT=10 python3 /opt/blfeed2Meraki/blfeed2Meraki.py sync --dry-ru
 | `BLFEED2MERAKI_STATE_DIR` | `/var/lib/blfeed2Meraki` | Where `blocklist.txt` and `hits.db` are kept |
 | `BLFEED2MERAKI_LISTEN_ADDR` | `0.0.0.0` | Address the syslog listener binds to |
 | `BLFEED2MERAKI_LISTEN_PORT` | `5514` | UDP port the syslog listener binds to |
+| `BLFEED2MERAKI_STATUS_SECONDS` | `60` | How often the listener prints a status line. `0` turns it off |
 
 ### Hit upload
 
